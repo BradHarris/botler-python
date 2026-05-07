@@ -1,6 +1,4 @@
-torch
-transformers
-accelerate
-TTS
+openai
+kokoro
 pydub
 simpleaudio

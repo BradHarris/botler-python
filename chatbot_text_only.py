@@ -7,12 +7,11 @@
 '''
 
 
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
 import time
 import threading
 import sys
 import json
+from openai import OpenAI
 
 
 class SimpleChatBot:
@@ -20,55 +19,56 @@ class SimpleChatBot:
         with open(config_path, "r", encoding="utf-8") as f:
             config = json.load(f)
 
-        print("Loading LLM model Parameters from config.json...")
+        print("Loading LLM config from config.json...")
         self.llm_config = config["llm"]
 
-        print("Loading LLM model:", self.llm_config["model_id"])
+        provider = self.llm_config.get("provider", "lmstudio")
+        print(f"LLM provider: {provider}")
+
+        if provider == "lmstudio":
+            base_url = self.llm_config.get("base_url", "http://127.0.0.1:1234/v1")
+            self.client = OpenAI(
+                base_url=base_url,
+                api_key="not-needed"  # LMStudio doesn't require an API key
+            )
+            self.model = self.llm_config["model_id"]
+            print(f"Connected to LMStudio at {base_url}")
+            print(f"Model: {self.model}")
+        else:
+            raise ValueError(f"Unknown LLM provider: {provider}")
+
         print("LLM settings:", {
-              k: v for k, v in self.llm_config.items() if k != "model_id"})
-
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            self.llm_config["model_id"], trust_remote_code=True)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            self.llm_config["model_id"],
-            torch_dtype=torch.float16,
-            device_map="auto",
-            trust_remote_code=True
-        )
-
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        print(f"Model loaded on device: {device}")
+              k: v for k, v in self.llm_config.items() if k not in ("model_id", "provider", "base_url")})
 
     def generate_prompt(self, user_input):
         prompt = f"User: {user_input}\nAssistant:"
         return prompt
 
     def generate_response(self, user_input):
-        prompt = self.generate_prompt(user_input)
-        inputs = self.tokenizer(
-            prompt, return_tensors="pt").to(self.model.device)
+        system_prompt = self.llm_config.get("prompt_behavior",
+                                            "You are a friendly and polite assistant who always replies clearly.")
 
-        eos_token_id = self.tokenizer.eos_token_id
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_input}
+        ]
 
-        outputs = self.model.generate(
-            **inputs,
-            max_new_tokens=self.llm_config.get("max_new_tokens", 150),
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            max_tokens=self.llm_config.get("max_new_tokens", 150),
             temperature=self.llm_config.get("temperature", 0.7),
             top_p=self.llm_config.get("top_p", 0.9),
-            do_sample=self.llm_config.get("do_sample", True),
-            eos_token_id=eos_token_id
+            stream=False
         )
-        response = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
-
-        if response.startswith(prompt):
-            response = response[len(prompt):].strip()
+        bot_response = response.choices[0].message.content
 
         # Clean unwanted tags
-        response = response.replace(
+        bot_response = bot_response.replace(
             "</think>", "").replace("<think>", "").strip()
-        response = response.split("User:")[0].strip()
+        bot_response = bot_response.split("User:")[0].strip()
 
-        return response
+        return bot_response
 
     def animate_typing(self, stop_event):
         animation = ["|", "/", "-", "\\"]
@@ -98,7 +98,7 @@ class SimpleChatBot:
             gen_thread = threading.Thread(target=generate)
             stop_event = threading.Event()
             animation_thread = threading.Thread(
-                target=self.animate_typing, args=(stop_event,))
+                target=animate_typing, args=(stop_event,))
 
             gen_thread.start()
             animation_thread.start()

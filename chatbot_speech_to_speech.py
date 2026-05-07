@@ -7,9 +7,15 @@
 '''
 
 
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from TTS.api import TTS
+import time
+import threading
+import sys
+import json
+import io
+import numpy as np
+import scipy.io.wavfile
+from openai import OpenAI
+from kokoro import KPipeline
 from pydub import AudioSegment
 from pydub.playback import _play_with_simpleaudio
 from io import BytesIO
@@ -17,11 +23,6 @@ import sounddevice as sd
 import webrtcvad
 import whisper
 import queue
-import threading
-import sys
-import time
-import json
-import numpy as np
 
 
 class ChatBotSpeech:
@@ -29,28 +30,33 @@ class ChatBotSpeech:
         with open(config_path, "r", encoding="utf-8") as f:
             self.config = json.load(f)
 
-        # Load LLM
+        # Load LLM from LMStudio
         llm_cfg = self.config["llm"]
-        print(f"Loading LLM model: {llm_cfg['model_id']}")
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            llm_cfg["model_id"], trust_remote_code=True)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            llm_cfg["model_id"],
-            torch_dtype=torch.float16,
-            device_map="auto",
-            trust_remote_code=True
-        )
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        print(f"LLM loaded on device: {device}")
+        provider = llm_cfg.get("provider", "lmstudio")
+        print(f"LLM provider: {provider}")
+
+        if provider == "lmstudio":
+            base_url = llm_cfg.get("base_url", "http://127.0.0.1:1234/v1")
+            self.client = OpenAI(
+                base_url=base_url,
+                api_key="not-needed"
+            )
+            self.model = llm_cfg["model_id"]
+            print(f"Connected to LMStudio at {base_url}")
+            print(f"Model: {self.model}")
+        else:
+            raise ValueError(f"Unknown LLM provider: {provider}")
+
+        print(f"LLM settings: { {k: v for k, v in llm_cfg.items() if k not in ('model_id', 'provider', 'base_url')} }")
         self.llm_config = llm_cfg
 
-        # Load TTS
+        # Load TTS (Kokoro)
         tts_cfg = self.config["tts"]
-        print(
-            f"Loading TTS model: {tts_cfg['model_id']} with speaker '{tts_cfg.get('speaker', 'default')}'")
-        self.tts = TTS(model_name=tts_cfg["model_id"])
-        self.speaker = tts_cfg.get("speaker")
+        print(f"Loading TTS model: {tts_cfg['model_id']} with speaker '{tts_cfg.get('speaker', 'af_heart')}'")
+        self.speaker = tts_cfg.get("speaker", "af_heart")
+        self.kokoro_pipeline = KPipeline(lang_code="a")
         self.audio_playback = None
+        print("Kokoro TTS loaded (model will download on first use)")
 
         # Load STT (Whisper)
         stt_cfg = self.config["stt"]
@@ -65,28 +71,45 @@ class ChatBotSpeech:
         self.frame_size = int(self.sample_rate * self.frame_duration / 1000)
         self.audio_queue = queue.Queue()
 
-    def generate_prompt(self, user_input):
-        return f"User: {user_input}\nAssistant:"
-
     def generate_response(self, user_input):
-        prompt = self.generate_prompt(user_input)
-        inputs = self.tokenizer(
-            prompt, return_tensors="pt").to(self.model.device)
-        outputs = self.model.generate(
-            **inputs,
-            max_new_tokens=self.llm_config.get("max_new_tokens", 150),
+        system_prompt = self.llm_config.get("prompt_behavior",
+                                            "You are a friendly and polite assistant who always replies clearly.")
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_input}
+        ]
+
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            max_tokens=self.llm_config.get("max_new_tokens", 150),
             temperature=self.llm_config.get("temperature", 0.7),
             top_p=self.llm_config.get("top_p", 0.9),
-            do_sample=self.llm_config.get("do_sample", True),
+            stream=False
         )
-        response = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
-        return response[len(prompt):].strip() if response.startswith(prompt) else response
+        bot_response = response.choices[0].message.content
+
+        # Clean unwanted tags
+        bot_response = bot_response.replace(
+            "</think>", "").replace("<think>", "").strip()
+        bot_response = bot_response.split("User:")[0].strip()
+
+        return bot_response
 
     def speak(self, text):
         if self.audio_playback and self.audio_playback.is_playing():
             self.audio_playback.stop()
-        wav_bytes = self.tts.tts_to_bytes(text, speaker=self.speaker)
-        audio = AudioSegment.from_file(BytesIO(wav_bytes), format="wav")
+        # Kokoro returns audio as a torch tensor; convert to WAV bytes for playback
+        for result in self.kokoro_pipeline(text, voice=self.speaker):
+            audio_tensor = result.audio
+            # Convert float32 tensor to int16 WAV
+            audio_np = (audio_tensor.numpy() * 32767).astype(np.int16)
+            wav_buf = io.BytesIO()
+            scipy.io.wavfile.write(wav_buf, rate=24000, data=audio_np)
+            wav_buf.seek(0)
+            audio = AudioSegment.from_file(wav_buf, format="wav")
+            break
         self.audio_playback = _play_with_simpleaudio(audio)
 
     def animate_typing(self, stop_event):
@@ -164,29 +187,22 @@ class ChatBotSpeech:
         return bot_response
 
     def chat(self):
-        print("🟢 Full Voice ChatBot is ready. Type or speak. Type 'exit' to quit.\n")
+        print("🟢 Full Voice ChatBot is ready. Listening on microphone.")
+        print("   Say 'exit' to stop.\n")
         while True:
-            print("Waiting for input (type or speak)...")
-            user_input = input("You (text): ").strip()
-
-            if user_input.lower() == "exit":
-                print("Goodbye!")
-                break
-
-            if user_input:
-                response = self.handle_input(user_input)
-                print("Bot:", response)
-                self.speak(response)
-                continue
-
-            # No text, wait for voice
+            # Always listen on microphone
             audio_bytes = self.record_audio()
             user_input = self.transcribe(audio_bytes)
             if not user_input:
                 print("Didn't catch that. Please try again.")
                 continue
 
-            print("You (voice):", user_input)
+            # Check for exit command
+            if user_input.lower().strip() == "exit":
+                print("Goodbye!")
+                break
+
+            print("You:", user_input)
             response = self.handle_input(user_input)
             print("Bot:", response)
             self.speak(response)
