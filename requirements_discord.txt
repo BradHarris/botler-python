@@ -1,0 +1,8 @@
+openai
+kokoro
+pydub
+sounddevice
+webrtcvad
+openai-whisper
+py-cord>=2.8.0rc2[voice]
+python-dotenv

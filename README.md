@@ -53,6 +53,7 @@ Ready to dive in? 🤖 Just pick the version that fits your needs and get chatti
 | ✅ Basic | `chatbot_text_only.py` | Text-only input and output |
 | ✅ Intermediate | `chatbot_text_to_speech.py` | Text input with spoken responses |
 | ✅ Advanced | `chatbot_speech_to_speech.py` | Full voice interaction (Whisper + TTS) |
+| ✅ Discord | `chatbot_discord.py` | Discord voice bot — joins voice channels and responds with voice |
 
 ---
 
@@ -91,6 +92,7 @@ project/
 ├── chatbot_text_only.py             # Text-only chatbot
 ├── chatbot_text_to_speech.py        # Text input with speech output
 ├── chatbot_speech_to_speech.py      # Full voice-based chatbot
+├── chatbot_discord.py               # Discord voice bot
 ├── config.json                      # Model configuration
 ├── requirements_*.txt               # Dependency files per version
 └── chatlog.txt                      # Conversation logs
@@ -154,6 +156,31 @@ python chatbot_text_to_speech.py
 ```bash
 python chatbot_speech_to_speech.py
 ```
+
+### Discord voice bot:
+
+```bash
+pip install -r requirements_discord.txt
+python chatbot_discord.py
+```
+
+The bot reads credentials from `.env` (gitignored):
+- `DISCORD_BOT_TOKEN` — your bot token
+- `DISCORD_SERVER_ID` — your server (guild) ID
+- `VOICE_CHANNEL_ID` — voice channel to auto-join on startup
+
+**Auto-join on startup:** If `VOICE_CHANNEL_ID` is set in `.env`, the bot automatically joins that channel when it starts.
+
+**Commands (when not auto-joining):**
+- `/join` — Bot joins the voice channel you are currently in
+- `/leave` — Bot leaves the voice channel
+- Say "exit" to make the bot leave
+
+> ⚠️ **Permission Required:** The bot needs `Connect` and `Speak` permissions in the voice channel. If you get a `4017` error, check the bot's permissions in your server settings.
+
+> ℹ️ **DAVE Protocol:** Discord's new End-to-End Encryption (DAVE) is now supported via py-cord 2.8.0rc2+. The bot can join voice channels and **speak** responses. However, voice **reception** (hearing users) is currently broken — this is a known py-cord issue tracked at [github.com/Pycord-Development/pycord/issues/3139](https://github.com/Pycord-Development/pycord/issues/3139). No code changes are needed once py-cord fixes it.
+
+> 💡 You need to create a Discord bot at [Discord Developer Portal](https://discord.com/developers/applications) and invite it with the `bot` + `applications.commands` scopes. The bot needs `Connect` and `Speak` permissions in voice channels.
 
 ---
 
