@@ -1,5 +1,6 @@
 {
   "llm": {
+    "enabled": false,
     "provider": "lmstudio",
     "base_url": "http://127.0.0.1:1234/v1",
     "model_id": "dobby-mini-unhinged-llama-3.1-8b_gguf",
@@ -9,13 +10,19 @@
     "prompt_behavior": "You are a friendly and polite assistant who always replies clearly."
   },
   "tts": {
-    "model_id": "hexgrad/Kokoro-82M",
-    "speaker": "af_heart"
+    "model_id": "ResembleAI/chatterbox-turbo",
+    "voice_prompt": "voices/kronk.wav",
+    "device": "auto"
   },
   "stt": {
     "model_id": "tiny",
     "language": "en",
     "energy_threshold": 300,
     "pause_threshold": 0.8
+  },
+  "discord": {
+    "http_host": "127.0.0.1",
+    "http_port": 8765,
+    "http_api_key": ""
   }
 }

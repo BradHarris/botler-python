@@ -12,28 +12,19 @@ import json
 import logging
 import os
 import sys
-import io
-import numpy as np
-import scipy.io.wavfile
 from pathlib import Path
 
+from aiohttp import web
+import numpy as np
 from dotenv import load_dotenv
 
 import discord
 from discord.ext import commands
-from discord.sinks import PCMSink
 from discord.voice import VoiceClient
 
-from openai import OpenAI
-from kokoro import KPipeline
-
-# Webrtcvad and whisper are used for STT pipeline
-try:
-    import webrtcvad
-    import whisper
-except ImportError:
-    print("webrtcvad and openai-whisper are required for voice input.")
-    sys.exit(1)
+from llm_engine import LLMEngine
+from tts_engine import TTSEngine
+from tts_pipeline import speak_pipelined_async
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -44,146 +35,81 @@ logging.basicConfig(
 )
 log = logging.getLogger("discord-voice-bot")
 
-# Silence noisy loggers
 logging.getLogger("discord.gateway").setLevel(logging.WARNING)
 logging.getLogger("discord.client").setLevel(logging.WARNING)
 logging.getLogger("PIL").setLevel(logging.WARNING)
 
 
 # ---------------------------------------------------------------------------
-# STT Engine  (VAD + Whisper)
+# Voice PCM Source
 # ---------------------------------------------------------------------------
-class STTEngine:
-    """Wraps VAD + Whisper so the Discord bot can transcribe voice."""
+class VoicePCMSource(discord.AudioSource):
+    """Plays raw PCM data through a Discord voice connection."""
 
-    def __init__(self, stt_cfg: dict):
-        self.vad = webrtcvad.Vad(2)  # aggressive mode
-        self.sample_rate = 16000
-        self.frame_duration = 30  # ms
-        self.frame_size = int(self.sample_rate * self.frame_duration / 1000)
-        self.model = whisper.load_model(stt_cfg["model_id"])
-        self.language = stt_cfg.get("language", "en")
+    def __init__(self, pcm: np.ndarray, frame_size: int = 1920):
+        self._pcm = pcm
+        self._frame_size = frame_size
+        self._offset = 0
+        self._done = False
 
-    def transcribe(self, audio_bytes: bytes) -> str | None:
-        """Transcribe raw int16 PCM audio bytes to text."""
-        if len(audio_bytes) == 0:
-            return None
-        audio_np = (
-            np.frombuffer(audio_bytes, dtype="int16")
-            .astype("float32") / 32768.0
-        )
-        result = self.model.transcribe(audio_np, language=self.language)
-        text = result["text"].strip()
-        return text if text else None
+    def is_done(self) -> bool:
+        return self._done
 
-    def convert_48k_to_16k(self, audio_48k: bytes) -> bytes:
-        """Downsample from 48kHz to 16kHz by keeping every 3rd sample."""
-        pcm = np.frombuffer(audio_48k, dtype=np.int16)
-        # Keep every 3rd sample (48000/16000 = 3)
-        downsampled = pcm[::3]
-        return downsampled.tobytes()
+    def read(self) -> bytes:
+        if self._done:
+            return b""
 
+        end = self._offset + self._frame_size
+        chunk = self._pcm[self._offset:end].tobytes()
+        self._offset = end
 
-# ---------------------------------------------------------------------------
-# LLM Engine
-# ---------------------------------------------------------------------------
-class LLMEngine:
-    """Wrapper around the OpenAI-compatible chat API."""
+        if self._offset >= len(self._pcm):
+            self._done = True
 
-    def __init__(self, llm_cfg: dict):
-        provider = llm_cfg.get("provider", "lmstudio")
-        if provider == "lmstudio":
-            base_url = llm_cfg.get("base_url", "http://127.0.0.1:1234/v1")
-            self.client = OpenAI(base_url=base_url, api_key="not-needed")
-        elif provider == "openai":
-            self.client = OpenAI(api_key=llm_cfg["api_key"])
-        else:
-            raise ValueError(f"Unknown LLM provider: {provider}")
-
-        self.model = llm_cfg["model_id"]
-        self.system_prompt = llm_cfg.get(
-            "prompt_behavior",
-            "You are a friendly and polite assistant who always replies clearly.",
-        )
-        self.max_tokens = llm_cfg.get("max_new_tokens", 150)
-        self.temperature = llm_cfg.get("temperature", 0.7)
-        self.top_p = llm_cfg.get("top_p", 0.9)
-
-    def generate(self, user_input: str) -> str:
-        messages = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": user_input},
-        ]
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            max_tokens=self.max_tokens,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            stream=False,
-        )
-        text = response.choices[0].message.content
-
-        # Clean model-specific tags
-        text = text.replace("</s>", "").replace("<|end|>", "").strip()
-        text = text.split("User:")[0].strip()
-        return text
-
-
-# ---------------------------------------------------------------------------
-# TTS Engine
-# ---------------------------------------------------------------------------
-class TTSEngine:
-    """Kokoro TTS that returns 24 kHz PCM bytes ready for Discord."""
-
-    def __init__(self, tts_cfg: dict):
-        self.speaker = tts_cfg.get("speaker", "af_heart")
-        self.kokoro = KPipeline(lang_code="a")
-
-    def synthesize(self, text: str) -> bytes:
-        """Return 24000 Hz mono int16 PCM audio bytes."""
-        for result in self.kokoro(text, voice=self.speaker):
-            audio_np = (result.audio.numpy() * 32767).astype(np.int16)
-            buf = io.BytesIO()
-            scipy.io.wavfile.write(buf, rate=24000, data=audio_np)
-            buf.seek(0)
-            wav_data = buf.read()
-            break
-
-        # Extract raw PCM from WAV header (skip first 44 bytes)
-        raw_pcm = wav_data[44:]
-        # Convert from 24 kHz to 48 kHz (Discord's required sample rate) by
-        # duplicating every sample (simple upsampling — good enough).
-        pcm = np.frombuffer(raw_pcm, dtype=np.int16)
-        upscaled = np.repeat(pcm, 2)
-        return upscaled.tobytes()  # 48 kHz, mono, 16-bit, 20 ms frames
+        return chunk
 
 
 # ---------------------------------------------------------------------------
 # Discord Voice Bot
 # ---------------------------------------------------------------------------
 class DiscordVoiceBot(commands.Bot):
-    """A Discord bot that joins voice channels and has full voice conversations."""
+    """Discord bot that speaks on command via TTS (Discord commands + HTTP API)."""
 
-    def __init__(self, config: dict, intents: discord.Intents):
+    def __init__(self, config: dict, config_dir: Path, intents: discord.Intents):
         super().__init__(
             intents=intents,
             command_prefix="/",
             help_command=None,
         )
         self.config = config
-        self.stt = STTEngine(config["stt"])
-        self.llm = LLMEngine(config["llm"])
-        self.tts = TTSEngine(config["tts"])
-        self._active_connections: dict[int, asyncio.Task] = {}
+        self.config_dir = config_dir
+        self.llm = LLMEngine.from_config(config.get("llm"))
+        self.tts = TTSEngine(config["tts"], config_dir=config_dir)
+        self.discord_cfg = config.get("discord", {})
         self._active_channel: discord.VoiceChannel | None = None
-        self._lock = asyncio.Lock()
+        self._speech_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self._speech_worker: asyncio.Task | None = None
+        self._http_runner: web.AppRunner | None = None
 
     # ---- events ----------------------------------------------------------
 
     async def on_ready(self):
         log.info("🤖 Bot is online as %s (ID: %s)", self.user, self.user.id)
+        self._speech_worker = asyncio.create_task(self._speech_worker_loop())
+        await self._start_http_server()
         await self._auto_join_voice_channel()
+
+    async def close(self):
+        if self._speech_worker:
+            await self._speech_queue.put(None)
+            try:
+                await self._speech_worker
+            except asyncio.CancelledError:
+                pass
+        if self._http_runner:
+            await self._http_runner.cleanup()
+        self.tts.shutdown()
+        await super().close()
 
     # ---- slash / prefix commands -----------------------------------------
 
@@ -194,17 +120,203 @@ class DiscordVoiceBot(commands.Bot):
             return
 
         channel = ctx.author.voice.channel
-        await self._connect(ctx, channel)
+        await self._connect(channel)
+        await ctx.reply(f"🔊 Joined **{channel}** — use `/say` or `/ask` to speak.")
 
     @commands.command(name="leave", description="Leave the voice channel.")
     async def leave(self, ctx: commands.Context):
-        vc = ctx.voice_client
+        vc = self._get_voice_client()
         if not vc:
             await ctx.reply("I am not in a voice channel.")
             return
 
-        await self._disconnect(ctx, vc)
+        await self._disconnect()
         await vc.disconnect()
+        await ctx.reply("👋 Left the voice channel.")
+
+    @commands.command(name="say", description="Speak text in the connected voice channel.")
+    async def say(self, ctx: commands.Context, *, text: str):
+        if not text.strip():
+            await ctx.reply("Usage: `/say <text>`")
+            return
+
+        try:
+            await self.enqueue_speech(text.strip())
+            await ctx.reply(f"🔊 Queued: {text[:200]}")
+        except RuntimeError as e:
+            await ctx.reply(str(e))
+
+    @commands.command(name="ask", description="Ask the LLM and speak the response.")
+    async def ask(self, ctx: commands.Context, *, prompt: str):
+        if not prompt.strip():
+            await ctx.reply("Usage: `/ask <prompt>`")
+            return
+
+        if not self.llm:
+            await ctx.reply("LLM is not configured. Set llm.base_url in config.json.")
+            return
+
+        await ctx.reply("🤔 *thinking…*")
+        try:
+            response = await asyncio.to_thread(self.llm.generate, prompt.strip())
+            log.info("💬 %s", response)
+            await self.enqueue_speech(response)
+            await ctx.reply(f"💬 {response[:500]}")
+        except RuntimeError as e:
+            await ctx.reply(str(e))
+
+    @commands.command(name="status", description="Show bot status.")
+    async def status(self, ctx: commands.Context):
+        vc = self._get_voice_client()
+        connected = vc is not None and vc.is_connected()
+        channel_name = self._active_channel.name if self._active_channel else "none"
+        llm_status = "enabled" if self.llm else "disabled"
+        queue_size = self._speech_queue.qsize()
+        await ctx.reply(
+            f"Voice: {'connected' if connected else 'disconnected'} "
+            f"(channel: {channel_name})\n"
+            f"LLM: {llm_status}\n"
+            f"Speech queue: {queue_size}"
+        )
+
+    # ---- speech queue ----------------------------------------------------
+
+    def _get_voice_client(self) -> VoiceClient | None:
+        if self._active_channel:
+            guild = self.get_guild(self._active_channel.guild.id)
+            if guild:
+                return discord.utils.get(guild.voice_clients, channel=self._active_channel)
+        for guild in self.guilds:
+            if guild.voice_client and guild.voice_client.is_connected():
+                return guild.voice_client
+        return None
+
+    async def enqueue_speech(self, text: str):
+        vc = self._get_voice_client()
+        if not vc or not vc.is_connected():
+            raise RuntimeError("Not connected to a voice channel. Use `/join` first.")
+        await self._speech_queue.put(text)
+
+    async def _speech_worker_loop(self):
+        while True:
+            text = await self._speech_queue.get()
+            if text is None:
+                break
+            try:
+                vc = self._get_voice_client()
+                if vc and vc.is_connected():
+                    await self._speak_to_channel(vc, text)
+            except Exception as e:
+                log.error("Speech worker error: %s", e, exc_info=True)
+            finally:
+                self._speech_queue.task_done()
+
+    async def _play_pcm_batch(self, vc: VoiceClient, pcm_bytes: bytes):
+        """Play one batch of PCM audio through the voice channel."""
+        if not pcm_bytes:
+            return
+
+        frame_size = 48_000 * 2 // 50  # 20 ms @ 48 kHz
+        pcm_np = np.frombuffer(pcm_bytes, dtype=np.int16)
+
+        source = VoicePCMSource(pcm_np, frame_size)
+        vc.play(source, after=lambda e: log.debug("Playback done: %s", e))
+
+        while not source.is_done():
+            await asyncio.sleep(0.05)
+
+    async def _speak_to_channel(self, vc: VoiceClient, text: str):
+        """Speak text line-by-line with pipelined synthesis."""
+
+        async def play_batch(pcm: bytes):
+            await self._play_pcm_batch(vc, pcm)
+
+        await speak_pipelined_async(self.tts, text, 48000, play_batch)
+        log.info("✅ Finished speaking.")
+
+    # ---- HTTP API --------------------------------------------------------
+
+    def _check_api_auth(self, request: web.Request) -> bool:
+        api_key = self.discord_cfg.get("http_api_key", "")
+        if not api_key:
+            return True
+        auth = request.headers.get("Authorization", "")
+        return auth == f"Bearer {api_key}"
+
+    async def _http_health(self, request: web.Request) -> web.Response:
+        if not self._check_api_auth(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        vc = self._get_voice_client()
+        return web.json_response({
+            "status": "ok",
+            "voice_connected": vc is not None and vc.is_connected(),
+            "llm_enabled": self.llm is not None,
+        })
+
+    async def _http_speak(self, request: web.Request) -> web.Response:
+        if not self._check_api_auth(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            return web.json_response({"error": "invalid JSON"}, status=400)
+
+        text = body.get("text", "").strip()
+        if not text:
+            return web.json_response({"error": "text is required"}, status=400)
+
+        try:
+            await self.enqueue_speech(text)
+        except RuntimeError:
+            return web.json_response(
+                {"error": "not connected to a voice channel"},
+                status=409,
+            )
+
+        return web.json_response({"status": "queued", "text": text})
+
+    async def _http_ask(self, request: web.Request) -> web.Response:
+        if not self._check_api_auth(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        if not self.llm:
+            return web.json_response({"error": "LLM not configured"}, status=503)
+
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            return web.json_response({"error": "invalid JSON"}, status=400)
+
+        prompt = body.get("prompt", "").strip()
+        if not prompt:
+            return web.json_response({"error": "prompt is required"}, status=400)
+
+        try:
+            response = await asyncio.to_thread(self.llm.generate, prompt)
+            await self.enqueue_speech(response)
+        except RuntimeError:
+            return web.json_response(
+                {"error": "not connected to a voice channel"},
+                status=409,
+            )
+
+        return web.json_response({"status": "queued", "response": response})
+
+    async def _start_http_server(self):
+        host = self.discord_cfg.get("http_host", "127.0.0.1")
+        port = int(self.discord_cfg.get("http_port", 8765))
+
+        app = web.Application()
+        app.router.add_get("/health", self._http_health)
+        app.router.add_post("/speak", self._http_speak)
+        app.router.add_post("/ask", self._http_ask)
+
+        self._http_runner = web.AppRunner(app)
+        await self._http_runner.setup()
+        site = web.TCPSite(self._http_runner, host, port)
+        await site.start()
+        log.info("🌐 HTTP API listening on http://%s:%s", host, port)
+
+    # ---- voice connection ------------------------------------------------
 
     async def _auto_join_voice_channel(self):
         """Auto-join the configured voice channel on startup."""
@@ -241,258 +353,60 @@ class DiscordVoiceBot(commands.Bot):
 
         log.info("🔊 Auto-joining voice channel '%s' (ID: %s)", channel.name, channel.id)
         try:
-            vc = await channel.connect(cls=VoiceClient)
+            await self._connect(channel)
+            log.info("✅ Connected and ready for commands.")
         except Exception as e:
             log.error("❌ Failed to join voice channel: %s", e)
+
+    async def _connect(self, channel: discord.VoiceChannel):
+        vc = self._get_voice_client()
+        if vc and vc.is_connected() and self._active_channel == channel:
             return
 
-        # Track the voice client
-        self.voice_client = vc
+        if vc and vc.is_connected():
+            await vc.move_to(channel)
+        else:
+            await channel.connect(cls=VoiceClient)
+
         self._active_channel = channel
 
-        # Start the voice loop for this connection
-        task = asyncio.create_task(self._voice_loop_auto(channel, vc))
-        self._active_connections[channel_id] = task
-        log.info("✅ Connected and listening.")
-
-    async def _voice_loop_auto(self, channel: discord.VoiceChannel, vc: VoiceClient):
-        """Voice loop for auto-join (no context.reply available)."""
-        try:
-            while True:
-                # Listen and transcribe
-                user_input = await self._listen_and_transcribe(vc, channel)
-                if not user_input:
-                    continue
-
-                if user_input.lower().strip() == "exit":
-                    log.info("Exit detected, disconnecting.")
-                    await self._safe_speak(channel, "👋 Goodbye!")
-                    await vc.disconnect()
-                    break
-
-                log.info("🗣️ %s", user_input)
-
-                # LLM
-                bot_response = self.llm.generate(user_input)
-                log.info("💬 %s", bot_response)
-
-                # TTS → send back to voice channel
-                await self._speak_to_channel(vc, bot_response)
-
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            log.error("Voice loop error: %s", e, exc_info=True)
-
-    async def _listen_and_transcribe(self, vc: VoiceClient, channel: discord.VoiceChannel) -> str:
-        """Use py-cord's start_recording to capture voice and return transcribed text."""
-        # Create a PCMSink to capture audio
-        sink = PCMSink()
-
-        # Create a future to get the result back from the callback thread
-        loop = asyncio.get_event_loop()
-        result_future = loop.create_future()
-
-        def on_recording_stopped(sink_obj, *args):
-            try:
-                # Get all audio data from users who spoke
-                all_audio = sink_obj.get_all_audio()
-                if not all_audio:
-                    result_future.set_result("")
-                    return
-
-                # Combine audio from all users
-                combined_audio = b""
-                for audio_data in all_audio:
-                    audio_data.seek(0)  # Reset to beginning
-                    combined_audio += audio_data.read()
-
-                if not combined_audio:
-                    result_future.set_result("")
-                    return
-
-                # Convert from 48kHz to 16kHz for Whisper
-                audio_16k = self.stt.convert_48k_to_16k(combined_audio)
-
-                # Transcribe
-                text = self.stt.transcribe(audio_16k)
-                result_future.set_result(text if text else "")
-
-            except Exception as e:
-                log.error("Error in recording callback: %s", e)
-                result_future.set_result("")
-
-        # Start recording (blocks until recording stops)
-        log.info("🎤 Starting recording on voice channel '%s'...", channel.name)
-        vc.start_recording(sink, on_recording_stopped)
-
-        # Wait for the callback to set the result
-        text = await result_future
-
-        # Stop recording to ensure cleanup
-        vc.stop_recording()
-
-        return text
-
-    # ---- internal --------------------------------------------------------
-
-    async def _connect(self, ctx: commands.Context, channel: discord.VoiceChannel):
-        async with self._lock:
-            if channel.id in self._active_connections:
-                await ctx.reply("I am already in this voice channel.")
-                return
-
-            await ctx.reply(f"🔊 Joining **{channel}** …")
-            vc = await channel.connect(cls=VoiceClient)
-            self._active_channel = channel
-            task = asyncio.create_task(self._voice_loop(ctx, vc, channel))
-            self._active_connections[channel.id] = task
-
-    async def _disconnect(self, ctx: commands.Context, vc: VoiceClient):
-        async with self._lock:
-            to_remove = [
-                ch_id for ch_id, task in self._active_connections.items()
-                if not task.done()
-            ]
-            for ch_id in to_remove:
-                task = self._active_connections.pop(ch_id)
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            self._active_channel = None
-
-    async def _voice_loop(self, ctx: commands.Context, vc: VoiceClient, channel: discord.VoiceChannel):
-        """Main loop: listen → transcribe → LLM → speak → repeat."""
-        try:
-            while True:
-                # Listen and transcribe
-                user_input = await self._listen_and_transcribe(vc, channel)
-                if not user_input:
-                    continue
-
-                # Skip if user said "exit"
-                if user_input.lower().strip() == "exit":
-                    log.info("Exit detected, disconnecting.")
-                    await self._safe_speak(channel, "👋 Goodbye!")
-                    await vc.disconnect()
-                    break
-
-                log.info("🗣️ %s", user_input)
-                await ctx.reply("🤔 *thinking…*")
-
-                # LLM
-                bot_response = self.llm.generate(user_input)
-                log.info("💬 %s", bot_response)
-
-                # TTS → send back to voice channel
-                await self._speak_to_channel(vc, bot_response)
-
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            log.error("Voice loop error: %s", e, exc_info=True)
-
-    async def _safe_speak(self, channel: discord.VoiceChannel, text: str):
-        """Speak text to a voice channel without a context."""
-        guild = self.get_guild(channel.guild.id)
-        if not guild:
-            return
-        vc = discord.utils.get(guild.voice_clients, channel=channel)
-        if not vc or not vc.is_connected():
-            return
-        await self._speak_to_channel(vc, text)
-
-    async def _speak_to_channel(self, vc: VoiceClient, text: str):
-        """Speak text to the voice channel in small audio chunks."""
-        pcm_bytes = self.tts.synthesize(text)
-        if not pcm_bytes:
-            return
-
-        # Discord expects 48 kHz, 1-channel, 16-bit PCM audio.
-        # We deliver 20 ms frames (1920 bytes at 48 kHz).
-        frame_size = 48_000 * 2 // 50  # 20 ms @ 48 kHz = 1920 bytes
-        pcm_np = np.frombuffer(pcm_bytes, dtype=np.int16)
-
-        # Discord voice expects a PCM source that yields bytes.
-        # We create a custom AudioSource.
-        source = VoicePCMSource(pcm_np, frame_size)
-        vc.play(source, after=lambda e: log.debug("Playback done: %s", e))
-
-        # Wait for playback to finish
-        while not source.is_done():
-            await asyncio.sleep(0.05)
-
-        log.info("✅ Finished speaking.")
-
-
-# ---------------------------------------------------------------------------
-# Voice PCM Source
-# ---------------------------------------------------------------------------
-class VoicePCMSource(discord.AudioSource):
-    """Plays raw PCM data through a Discord voice connection."""
-
-    def __init__(self, pcm: np.ndarray, frame_size: int = 1920):
-        self._pcm = pcm
-        self._frame_size = frame_size
-        self._offset = 0
-        self._done = False
-
-    def is_done(self) -> bool:
-        return self._done
-
-    def read(self) -> bytes:
-        if self._done:
-            return b""
-
-        end = self._offset + self._frame_size
-        chunk = self._pcm[self._offset:end].tobytes()
-        self._offset = end
-
-        if self._offset >= len(self._pcm):
-            self._done = True
-
-        return chunk
+    async def _disconnect(self):
+        self._active_channel = None
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 def main():
-    # Load .env
-    env_path = Path(__file__).parent / ".env"
+    config_dir = Path(__file__).parent
+
+    env_path = config_dir / ".env"
     if env_path.exists():
         load_dotenv(env_path, override=True)
         log.info("✅ Loaded .env")
     else:
         log.warning("⚠️  .env file not found at %s", env_path)
 
-    # Load config
-    config_path = Path(__file__).parent / "config.json"
+    config_path = config_dir / "config.json"
     if config_path.exists():
         with open(config_path, "r", encoding="utf-8") as f:
             config = json.load(f)
     else:
         log.warning("⚠️  config.json not found — using defaults")
-        config = {"llm": {}, "tts": {}, "stt": {}}
+        config = {"tts": {}, "discord": {}}
 
-    # Discord bot token (from .env)
     token = os.environ.get("DISCORD_BOT_TOKEN", "")
     if not token:
         print("❌ No Discord bot token found.")
         print("   Set DISCORD_BOT_TOKEN in .env")
         sys.exit(1)
 
-    # Set up intents — need voice state + message content + guilds
     intents = discord.Intents.default()
     intents.voice_states = True
     intents.message_content = True
     intents.guilds = True
 
-    bot = DiscordVoiceBot(config, intents)
-
-    # Run the bot
+    bot = DiscordVoiceBot(config, config_dir, intents)
     bot.run(token)
 
 

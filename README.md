@@ -11,7 +11,7 @@ Unlike typical chatbot solutions that rely on external servers or APIs, this pro
 Over the past months, I've explored many open-source and commercial **Local AI Chatbot** projects, analyzing trade-offs between performance, accuracy, and system resources. The goal of this project was to:
 
 - 🧠 Use the **most efficient and lightweight LLM** available for text generation  
-- 🔊 Integrate a **natural-sounding, fast Text-to-Speech** (TTS) model  
+- 🔊 Integrate a **natural-sounding, fast Text-to-Speech** (TTS) model with voice cloning  
 - 🎙️ Add **speech input** support using small but powerful STT models  
 - 💻 Run 100% locally — great for offline assistants, personal use, or edge devices  
 - 🧩 Provide clean, modular Python code to expand or modify with ease
@@ -19,7 +19,7 @@ Over the past months, I've explored many open-source and commercial **Local AI C
 After testing many models and options, I selected the following:
 
 - **LLM**: [`DeepSeek-R1-Distill-Qwen-1.5B`](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B) — a highly optimized instruction-tuned model, fast and accurate even on consumer GPUs.
-- **TTS**: [`Kokoro-82M`](https://huggingface.co/hexgrad/Kokoro-82M) — a lightweight yet expressive voice model with speaker selection (British, American, male/female).
+- **TTS**: [`Chatterbox-Turbo`](https://huggingface.co/ResembleAI/chatterbox-turbo) — zero-shot voice cloning from a reference WAV clip.
 - **STT**: [`Whisper-tiny`](https://huggingface.co/openai/whisper-tiny) — small and surprisingly accurate for transcribing English speech.
 
 ---
@@ -27,12 +27,14 @@ After testing many models and options, I selected the following:
 ## ✨ Cool Features
 
 - ✅ **Prompt customization**: define assistant tone/behavior with a simple string
-- ✅ **Voice selection**: switch between dozens of speakers for TTS (e.g., `af_heart`, `am_michael`, `bf_emma`, etc.)
+- ✅ **Voice cloning**: replicate any voice from a ~10 second reference WAV file
 - ✅ **Typing animation**: bot simulates thinking with a "typing..." animation
 - ✅ **Streaming voice playback**: no `.wav` files saved, audio plays in realtime
-- ✅ **VAD support**: automatically detects when the user has stopped speaking
+- ✅ **VAD support**: automatically detects when the user has stopped speaking (local CLI)
 - ✅ **Chat history**: short-term memory with logging to `chatlog.txt`
 - ✅ **Modular config**: all models and settings live in `config.json` for easy tweaks
+- ✅ **Discord command-driven TTS**: speak on demand via `/say` or HTTP API
+- ✅ **Optional LLM**: Discord bot works as TTS-only when no LLM endpoint is configured
 - ✅ **100% offline**: you can even disconnect Wi-Fi and everything will work 🚫🌐
 
 This project is ideal for:
@@ -53,35 +55,59 @@ Ready to dive in? 🤖 Just pick the version that fits your needs and get chatti
 | ✅ Basic | `chatbot_text_only.py` | Text-only input and output |
 | ✅ Intermediate | `chatbot_text_to_speech.py` | Text input with spoken responses |
 | ✅ Advanced | `chatbot_speech_to_speech.py` | Full voice interaction (Whisper + TTS) |
-| ✅ Discord | `chatbot_discord.py` | Discord voice bot — joins voice channels and responds with voice |
+| ✅ Discord | `chatbot_discord.py` | Discord TTS bot — speaks on command via Discord or HTTP |
 
 ---
 
 ## 📦 Requirements
 
-- Python 3.9+
+- Python 3.10+ (3.11 recommended for Chatterbox)
 - Anaconda (recommended)
-- CUDA 11.8 for GPU acceleration (optional)
-- ffmpeg for audio playback in TTS
+- CUDA 11.8+ for GPU acceleration (optional but recommended for TTS)
+- ~6 GB VRAM minimum for Chatterbox Turbo on GPU
+- ffmpeg for audio playback in TTS (managed via mise in this project)
 
 ---
 
 ## ⚙️ Installation
 
-First, create a virtual environment:
+### Option A: mise (recommended)
+
+This project includes a [`mise.toml`](mise.toml) that pins Python 3.11 and auto-creates a `.venv` in the project directory.
 
 ```bash
-conda create -n voicebot python=3.10
+cd botler-python
+mise install          # install Python 3.11
+mise trust            # if prompted, trust this project's config
+cd .                  # re-enter dir so mise activates .venv (or: eval "$(mise activate zsh)")
+
+# Install deps for the variant you want:
+mise run setup-text     # text-only
+mise run setup-tts      # text-to-speech
+mise run setup-stt      # speech-to-speech
+mise run setup-discord  # Discord bot
+```
+
+Run a CLI bot:
+
+```bash
+mise run text    # chatbot_text_only.py
+mise run tts     # chatbot_text_to_speech.py
+mise run stt     # chatbot_speech_to_speech.py
+mise run discord # chatbot_discord.py
+```
+
+Make sure mise is activated in your shell (`eval "$(mise activate zsh)"` in `~/.zshrc`).
+
+### Option B: conda
+
+```bash
+conda create -n voicebot python=3.11
 conda activate voicebot
-```
-
-Then install dependencies using the appropriate file:
-
-```bash
-pip install -r requirements_text_only.txt
 pip install -r requirements_text_to_speech.txt
-pip install -r requirements_speech_to_speech.txt
 ```
+
+Place a reference voice WAV file at `voices/reference.wav` (or update `tts.voice_prompt` in `config.json`). A clean ~10 second clip works best for voice cloning.
 
 ---
 
@@ -92,8 +118,11 @@ project/
 ├── chatbot_text_only.py             # Text-only chatbot
 ├── chatbot_text_to_speech.py        # Text input with speech output
 ├── chatbot_speech_to_speech.py      # Full voice-based chatbot
-├── chatbot_discord.py               # Discord voice bot
+├── chatbot_discord.py               # Discord TTS bot (command-driven)
+├── tts_engine.py                    # Shared Chatterbox Turbo TTS engine
+├── llm_engine.py                    # Shared optional LLM engine
 ├── config.json                      # Model configuration
+├── voices/                          # Reference WAV files for voice cloning
 ├── requirements_*.txt               # Dependency files per version
 └── chatlog.txt                      # Conversation logs
 ```
@@ -102,38 +131,73 @@ project/
 
 ## 🧠 Used Models
 
-- **LLM**: [DeepSeek-R1-Distill-Qwen-1.5B](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B)
-- **TTS**: [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (with voice selection)
+- **LLM**: [DeepSeek-R1-Distill-Qwen-1.5B](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B) (or any OpenAI-compatible endpoint)
+- **TTS**: [Chatterbox-Turbo](https://huggingface.co/ResembleAI/chatterbox-turbo) (voice cloning from reference WAV)
 - **STT**: [Whisper-Tiny](https://huggingface.co/openai/whisper-tiny)
 
 ---
 
 ## 🛠 Configuration
 
-The `config.json` file holds all model settings, like model IDs, temperature, speaker voice, etc. Example:
+The `config.json` file holds all model settings. Example:
 
 ```json
 {
   "llm": {
-    "model_id": "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+    "enabled": true,
+    "provider": "lmstudio",
+    "base_url": "http://127.0.0.1:1234/v1",
+    "model_id": "dobby-mini-unhinged-llama-3.1-8b_gguf",
     "temperature": 0.7,
     "top_p": 0.9,
     "max_new_tokens": 150,
-    "do_sample": true,
     "prompt_behavior": "You are a friendly and polite assistant who always replies clearly."
   },
   "tts": {
-    "model_id": "hexgrad/Kokoro-82M",
-    "speaker": "af_heart"
+    "model_id": "ResembleAI/chatterbox-turbo",
+    "voice_prompt": "voices/reference.wav",
+    "device": "auto"
   },
   "stt": {
     "model_id": "tiny",
     "language": "en",
     "energy_threshold": 300,
     "pause_threshold": 0.8
+  },
+  "discord": {
+    "http_host": "127.0.0.1",
+    "http_port": 8765,
+    "http_api_key": ""
   }
 }
 ```
+
+### TTS-only Discord bot (no LLM)
+
+Omit the `llm` section, set `"enabled": false`, or leave `base_url` empty:
+
+```json
+{
+  "tts": {
+    "model_id": "ResembleAI/chatterbox-turbo",
+    "voice_prompt": "voices/my_voice.wav",
+    "device": "auto"
+  },
+  "discord": {
+    "http_port": 8765
+  }
+}
+```
+
+### Voice reference
+
+- Set `tts.voice_prompt` to a WAV file path (relative to project root)
+- Use a clean ~10 second clip with minimal background noise
+- Chatterbox Turbo supports paralinguistic tags like `[laugh]`, `[chuckle]`, `[cough]`
+
+### Device selection
+
+`tts.device` can be `"auto"` (CUDA → MPS → CPU), `"cuda"`, `"mps"`, or `"cpu"`.
 
 ---
 
@@ -157,7 +221,7 @@ python chatbot_text_to_speech.py
 python chatbot_speech_to_speech.py
 ```
 
-### Discord voice bot:
+### Discord TTS bot:
 
 ```bash
 pip install -r requirements_discord.txt
@@ -169,16 +233,41 @@ The bot reads credentials from `.env` (gitignored):
 - `DISCORD_SERVER_ID` — your server (guild) ID
 - `VOICE_CHANNEL_ID` — voice channel to auto-join on startup
 
-**Auto-join on startup:** If `VOICE_CHANNEL_ID` is set in `.env`, the bot automatically joins that channel when it starts.
+**Auto-join on startup:** If `VOICE_CHANNEL_ID` is set in `.env`, the bot automatically joins that channel when it starts and waits for commands.
 
-**Commands (when not auto-joining):**
+**Discord commands:**
 - `/join` — Bot joins the voice channel you are currently in
 - `/leave` — Bot leaves the voice channel
-- Say "exit" to make the bot leave
+- `/say <text>` — Speak the given text in the voice channel
+- `/ask <prompt>` — Ask the LLM and speak the response (requires LLM config)
+- `/status` — Show connection and LLM status
+
+**HTTP API** (starts automatically with the Discord bot):
+
+| Endpoint | Method | Body | Description |
+|----------|--------|------|-------------|
+| `/health` | GET | — | Bot health and connection status |
+| `/speak` | POST | `{"text": "Hello"}` | Queue text for TTS playback |
+| `/ask` | POST | `{"prompt": "..."}` | LLM generate + TTS (requires LLM) |
+
+```bash
+# Health check
+curl http://127.0.0.1:8765/health
+
+# Speak text
+curl -X POST http://127.0.0.1:8765/speak \
+  -H "Content-Type: application/json" \
+  -d '{"text": "Hello everyone!"}'
+
+# Ask LLM and speak response
+curl -X POST http://127.0.0.1:8765/ask \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Tell me a fun fact about space"}'
+```
+
+If `discord.http_api_key` is set in config, include `Authorization: Bearer <key>` on all HTTP requests.
 
 > ⚠️ **Permission Required:** The bot needs `Connect` and `Speak` permissions in the voice channel. If you get a `4017` error, check the bot's permissions in your server settings.
-
-> ℹ️ **DAVE Protocol:** Discord's new End-to-End Encryption (DAVE) is now supported via py-cord 2.8.0rc2+. The bot can join voice channels and **speak** responses. However, voice **reception** (hearing users) is currently broken — this is a known py-cord issue tracked at [github.com/Pycord-Development/pycord/issues/3139](https://github.com/Pycord-Development/pycord/issues/3139). No code changes are needed once py-cord fixes it.
 
 > 💡 You need to create a Discord bot at [Discord Developer Portal](https://discord.com/developers/applications) and invite it with the `bot` + `applications.commands` scopes. The bot needs `Connect` and `Speak` permissions in voice channels.
 

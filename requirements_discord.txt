@@ -1,8 +1,11 @@
 openai
-kokoro
+chatterbox-tts
+peft
+torchaudio
+scipy
+numpy
 pydub
-sounddevice
-webrtcvad
-openai-whisper
+simpleaudio
+aiohttp
 py-cord>=2.8.0rc2[voice]
 python-dotenv

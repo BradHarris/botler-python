@@ -1,0 +1,55 @@
+[tools]
+python = "3.11"
+ffmpeg = "latest"
+
+[env]
+_.python.venv = { path = ".venv", create = true }
+
+[tasks.setup-text]
+description = "Install deps for text-only CLI"
+run = "pip install -r requirements_text_only.txt"
+depends = ["setup-venv"]
+
+[tasks.setup-tts]
+description = "Install deps for text-to-speech CLI"
+run = "pip install -r requirements_text_to_speech.txt"
+depends = ["setup-venv"]
+
+[tasks.setup-stt]
+description = "Install deps for speech-to-speech CLI"
+run = "pip install -r requirements_speech_to_speech.txt"
+depends = ["setup-venv"]
+
+[tasks.setup-discord]
+description = "Install deps for Discord bot"
+run = "pip install -r requirements_discord.txt"
+depends = ["setup-venv"]
+
+[tasks.setup-venv]
+description = "Ensure the project virtualenv exists"
+run = "true"
+
+[tasks.text]
+description = "Run text-only chatbot"
+run = "python chatbot_text_only.py"
+depends = ["setup-text"]
+
+[tasks.tts]
+description = "Run text-to-speech chatbot"
+run = "python chatbot_text_to_speech.py"
+depends = ["setup-tts"]
+
+[tasks.tts-only]
+description = "Alias for TTS CLI (set llm.enabled=false in config for speak-only mode)"
+run = "python chatbot_text_to_speech.py"
+depends = ["setup-tts"]
+
+[tasks.stt]
+description = "Run speech-to-speech chatbot"
+run = "python chatbot_speech_to_speech.py"
+depends = ["setup-stt"]
+
+[tasks.discord]
+description = "Run Discord bot"
+run = "python chatbot_discord.py"
+depends = ["setup-discord"]

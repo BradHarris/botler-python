@@ -1,5 +1,9 @@
 openai
-kokoro
+chatterbox-tts
+peft
+torchaudio
+scipy
+numpy
 pydub
 simpleaudio
 sounddevice

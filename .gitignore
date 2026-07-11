@@ -36,6 +36,7 @@ models/
 *.mp3
 *.flac
 *.ogg
+.tts_cache/
 chatlog.txt
 
 # Hugging Face cache (optional, recommended to ignore for cleanliness)
@@ -54,3 +55,4 @@ Thumbs.db
 
 # Logs
 *.log
+.cursor/
