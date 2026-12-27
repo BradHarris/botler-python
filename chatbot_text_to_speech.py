@@ -7,6 +7,8 @@
 '''
 
 
+import load_env  # noqa: F401 — load .env before other imports
+
 import time
 import threading
 import sys

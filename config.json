@@ -10,8 +10,9 @@
     "prompt_behavior": "You are a friendly and polite assistant who always replies clearly."
   },
   "tts": {
+    "model_variant": "turbo",
     "model_id": "ResembleAI/chatterbox-turbo",
-    "voice_prompt": "voices/kronk.wav",
+    "voice_prompt": "voices/steve.ogg",
     "device": "auto"
   },
   "stt": {

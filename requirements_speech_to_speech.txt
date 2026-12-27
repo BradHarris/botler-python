@@ -9,3 +9,4 @@ simpleaudio
 sounddevice
 webrtcvad
 openai-whisper
+python-dotenv

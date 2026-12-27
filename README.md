@@ -19,7 +19,7 @@ Over the past months, I've explored many open-source and commercial **Local AI C
 After testing many models and options, I selected the following:
 
 - **LLM**: [`DeepSeek-R1-Distill-Qwen-1.5B`](https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B) — a highly optimized instruction-tuned model, fast and accurate even on consumer GPUs.
-- **TTS**: [`Chatterbox-Turbo`](https://huggingface.co/ResembleAI/chatterbox-turbo) — zero-shot voice cloning from a reference WAV clip.
+- **TTS**: [`Chatterbox-Turbo`](https://huggingface.co/ResembleAI/chatterbox-turbo) — zero-shot voice cloning from a reference WAV or OGG clip.
 - **STT**: [`Whisper-tiny`](https://huggingface.co/openai/whisper-tiny) — small and surprisingly accurate for transcribing English speech.
 
 ---
@@ -27,7 +27,7 @@ After testing many models and options, I selected the following:
 ## ✨ Cool Features
 
 - ✅ **Prompt customization**: define assistant tone/behavior with a simple string
-- ✅ **Voice cloning**: replicate any voice from a ~10 second reference WAV file
+- ✅ **Voice cloning**: replicate any voice from a ~10 second reference WAV or OGG file
 - ✅ **Typing animation**: bot simulates thinking with a "typing..." animation
 - ✅ **Streaming voice playback**: no `.wav` files saved, audio plays in realtime
 - ✅ **VAD support**: automatically detects when the user has stopped speaking (local CLI)
@@ -56,6 +56,7 @@ Ready to dive in? 🤖 Just pick the version that fits your needs and get chatti
 | ✅ Intermediate | `chatbot_text_to_speech.py` | Text input with spoken responses |
 | ✅ Advanced | `chatbot_speech_to_speech.py` | Full voice interaction (Whisper + TTS) |
 | ✅ Discord | `chatbot_discord.py` | Discord TTS bot — speaks on command via Discord or HTTP |
+| ✅ Export | `tts_export.py` | Batch text-to-WAV export (splits on blank lines between paragraphs) |
 
 ---
 
@@ -95,6 +96,7 @@ mise run text    # chatbot_text_only.py
 mise run tts     # chatbot_text_to_speech.py
 mise run stt     # chatbot_speech_to_speech.py
 mise run discord # chatbot_discord.py
+mise run export  # tts_export.py — text file to WAV
 ```
 
 Make sure mise is activated in your shell (`eval "$(mise activate zsh)"` in `~/.zshrc`).
@@ -107,7 +109,24 @@ conda activate voicebot
 pip install -r requirements_text_to_speech.txt
 ```
 
-Place a reference voice WAV file at `voices/reference.wav` (or update `tts.voice_prompt` in `config.json`). A clean ~10 second clip works best for voice cloning.
+Place a reference voice file at `voices/reference.wav` or `voices/reference.ogg` (or update `tts.voice_prompt` in `config.json`). A clean ~10 second clip works best for voice cloning.
+
+### Secrets (`.env`)
+
+Copy the example file and add your tokens locally — `.env` is gitignored and never committed:
+
+```bash
+cp .env.example .env
+```
+
+| Variable | Used for |
+|----------|----------|
+| `HF_TOKEN` | Hugging Face model downloads (Chatterbox, etc.) |
+| `DISCORD_BOT_TOKEN` | Discord bot only |
+| `DISCORD_SERVER_ID` | Discord bot only |
+| `VOICE_CHANNEL_ID` | Discord bot auto-join |
+
+`huggingface_hub` reads `HF_TOKEN` automatically once it is in the environment. Shell exports take precedence over `.env` if both are set.
 
 ---
 
@@ -119,10 +138,11 @@ project/
 ├── chatbot_text_to_speech.py        # Text input with speech output
 ├── chatbot_speech_to_speech.py      # Full voice-based chatbot
 ├── chatbot_discord.py               # Discord TTS bot (command-driven)
+├── tts_export.py                    # Batch text-to-WAV export CLI
 ├── tts_engine.py                    # Shared Chatterbox Turbo TTS engine
 ├── llm_engine.py                    # Shared optional LLM engine
 ├── config.json                      # Model configuration
-├── voices/                          # Reference WAV files for voice cloning
+├── voices/                          # Reference audio files for voice cloning (WAV/OGG)
 ├── requirements_*.txt               # Dependency files per version
 └── chatlog.txt                      # Conversation logs
 ```
@@ -154,9 +174,12 @@ The `config.json` file holds all model settings. Example:
     "prompt_behavior": "You are a friendly and polite assistant who always replies clearly."
   },
   "tts": {
-    "model_id": "ResembleAI/chatterbox-turbo",
+    "model_variant": "standard",
+    "model_id": "ResembleAI/chatterbox",
     "voice_prompt": "voices/reference.wav",
-    "device": "auto"
+    "device": "auto",
+    "exaggeration": 0.5,
+    "cfg_weight": 0.5
   },
   "stt": {
     "model_id": "tiny",
@@ -191,7 +214,31 @@ Omit the `llm` section, set `"enabled": false`, or leave `base_url` empty:
 
 ### Voice reference
 
-- Set `tts.voice_prompt` to a WAV file path (relative to project root)
+- Set `tts.voice_prompt` to a WAV or OGG file path (relative to project root)
+- A clean ~10 second clip works best for voice cloning
+
+### Model variant
+
+| `tts.model_variant` | Model | Notes |
+|---------------------|-------|-------|
+| `turbo` | [Chatterbox-Turbo](https://huggingface.co/ResembleAI/chatterbox-turbo) | Faster; no exaggeration/pace controls |
+| `standard` | [Chatterbox](https://huggingface.co/ResembleAI/chatterbox) | Supports `exaggeration` and `cfg_weight` (pace) |
+
+Standard-model controls (both default to `0.5`):
+
+- `exaggeration` — expressiveness (`0.3` neutral, `0.7+` dramatic)
+- `cfg_weight` — pace (`~0.3` slower if reference speaker is fast, higher = more deliberate)
+
+Switch back to turbo:
+
+```json
+"tts": {
+  "model_variant": "turbo",
+  "model_id": "ResembleAI/chatterbox-turbo",
+  ...
+}
+```
+
 - Use a clean ~10 second clip with minimal background noise
 - Chatterbox Turbo supports paralinguistic tags like `[laugh]`, `[chuckle]`, `[cough]`
 
@@ -219,6 +266,18 @@ python chatbot_text_to_speech.py
 
 ```bash
 python chatbot_speech_to_speech.py
+```
+
+### Batch text-to-WAV export:
+
+Splits input on blank lines (paragraphs), synthesizes each with Chatterbox Turbo, and writes one concatenated WAV:
+
+```bash
+python tts_export.py -o story.wav story.txt
+python tts_export.py -o out.wav --text "Hello, world."
+python tts_export.py -o out.wav --text $'First paragraph.\n\nSecond paragraph.'
+cat story.txt | python tts_export.py -o story.wav
+mise run export -- -o story.wav story.txt
 ```
 
 ### Discord TTS bot:

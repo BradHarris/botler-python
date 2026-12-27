@@ -7,3 +7,4 @@ numpy
 sounddevice
 pydub
 simpleaudio
+python-dotenv

@@ -1,6 +1,8 @@
-"""Chatterbox Turbo TTS engine shared across all bots."""
+"""Chatterbox TTS engine shared across all bots."""
 
 from __future__ import annotations
+
+import load_env  # noqa: F401 — load .env before Hugging Face hub calls
 
 import io
 import logging
@@ -20,9 +22,56 @@ import numpy as np
 import scipy.io.wavfile
 import scipy.signal
 import torch
+from chatterbox.tts import ChatterboxTTS
 from chatterbox.tts_turbo import ChatterboxTurboTTS
 
 log = logging.getLogger(__name__)
+
+VOICE_PROMPT_SUFFIXES = frozenset({".wav", ".ogg"})
+MODEL_VARIANTS = frozenset({"turbo", "standard"})
+
+
+def resolve_voice_prompt(voice_prompt: str, config_dir: Path) -> Path:
+    """Resolve and validate a voice reference audio file path."""
+    if not voice_prompt:
+        raise ValueError(
+            "tts.voice_prompt is required — set it to a reference audio file path "
+            "(WAV or OGG; ~10 seconds recommended for voice cloning)."
+        )
+
+    path = (config_dir / voice_prompt).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Voice reference file not found: {path}")
+
+    suffix = path.suffix.lower()
+    if suffix not in VOICE_PROMPT_SUFFIXES:
+        supported = ", ".join(sorted(VOICE_PROMPT_SUFFIXES))
+        raise ValueError(
+            f"Unsupported voice reference format {suffix!r} for {path.name}. "
+            f"Supported formats: {supported}"
+        )
+
+    return path
+
+
+def resolve_model_variant(tts_cfg: dict) -> str:
+    """Pick turbo or standard Chatterbox from config."""
+    variant = tts_cfg.get("model_variant")
+    if variant:
+        variant = str(variant).lower()
+        if variant not in MODEL_VARIANTS:
+            supported = ", ".join(sorted(MODEL_VARIANTS))
+            raise ValueError(
+                f"Unsupported tts.model_variant {variant!r}. Supported: {supported}"
+            )
+        return variant
+
+    model_id = str(tts_cfg.get("model_id", "")).lower()
+    if "turbo" in model_id:
+        return "turbo"
+    if "chatterbox" in model_id:
+        return "standard"
+    return "turbo"
 
 
 def resolve_device(device: str = "auto") -> str:
@@ -60,7 +109,7 @@ def resample_pcm(pcm: np.ndarray, source_rate: int, target_rate: int) -> np.ndar
 
 
 class TTSEngine:
-    """Chatterbox Turbo TTS with voice cloning from a reference WAV."""
+    """Chatterbox TTS with voice cloning from a reference audio file."""
 
     def __init__(
         self,
@@ -74,6 +123,7 @@ class TTSEngine:
         self._local = _local
         self._runner = None
         self._inference_lock = threading.Lock()
+        self.model_variant = resolve_model_variant(tts_cfg)
 
         if _local:
             self._load_model(tts_cfg)
@@ -83,31 +133,57 @@ class TTSEngine:
             self._runner = SynthProcessRunner(tts_cfg, self._config_dir)
             self.sample_rate = self._runner.sample_rate
             self.device = tts_cfg.get("device", "auto")
-            self.voice_prompt = (self._config_dir / tts_cfg["voice_prompt"]).resolve()
+            self.voice_prompt = resolve_voice_prompt(
+                tts_cfg["voice_prompt"], self._config_dir
+            )
+
+    def _generate_kwargs(self) -> dict:
+        if self.model_variant != "standard":
+            return {}
+
+        return {
+            "exaggeration": float(self._tts_cfg.get("exaggeration", 0.5)),
+            "cfg_weight": float(self._tts_cfg.get("cfg_weight", 0.5)),
+        }
 
     def _load_model(self, tts_cfg: dict) -> None:
-        voice_prompt = tts_cfg.get("voice_prompt")
-        if not voice_prompt:
-            raise ValueError(
-                "tts.voice_prompt is required — set it to a reference WAV file path "
-                "(~10 seconds recommended for voice cloning)."
-            )
+        self.voice_prompt = resolve_voice_prompt(
+            tts_cfg.get("voice_prompt", ""), self._config_dir
+        )
 
-        self.voice_prompt = (self._config_dir / voice_prompt).resolve()
-        if not self.voice_prompt.is_file():
-            raise FileNotFoundError(
-                f"Voice reference WAV not found: {self.voice_prompt}"
-            )
-
-        model_id = tts_cfg.get("model_id", "ResembleAI/chatterbox-turbo")
+        model_id = tts_cfg.get(
+            "model_id",
+            "ResembleAI/chatterbox-turbo"
+            if self.model_variant == "turbo"
+            else "ResembleAI/chatterbox",
+        )
         self.device = resolve_device(tts_cfg.get("device", "auto"))
+
+        if self.model_variant == "turbo" and (
+            "exaggeration" in tts_cfg or "cfg_weight" in tts_cfg
+        ):
+            log.warning(
+                "tts.exaggeration and tts.cfg_weight are ignored on turbo; "
+                "set tts.model_variant to \"standard\" to use them"
+            )
+
         log.info(
-            "Loading TTS model %s on %s with voice prompt %s",
+            "Loading TTS model %s (%s) on %s with voice prompt %s",
             model_id,
+            self.model_variant,
             self.device,
             self.voice_prompt,
         )
-        self.model = ChatterboxTurboTTS.from_pretrained(device=self.device)
+        if self.model_variant == "standard":
+            gen_kwargs = self._generate_kwargs()
+            log.info(
+                "Standard model controls: exaggeration=%s cfg_weight=%s (pace)",
+                gen_kwargs["exaggeration"],
+                gen_kwargs["cfg_weight"],
+            )
+            self.model = ChatterboxTTS.from_pretrained(device=self.device)
+        else:
+            self.model = ChatterboxTurboTTS.from_pretrained(device=self.device)
         self.sample_rate = self.model.sr
 
     def _synthesize_pcm_local(self, text: str, target_rate: int) -> np.ndarray:
@@ -118,6 +194,7 @@ class TTSEngine:
             wav = self.model.generate(
                 text.strip(),
                 audio_prompt_path=str(self.voice_prompt),
+                **self._generate_kwargs(),
             )
 
         pcm = _tensor_to_int16_pcm(wav)

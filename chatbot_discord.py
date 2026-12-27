@@ -14,9 +14,10 @@ import os
 import sys
 from pathlib import Path
 
+import load_env  # noqa: F401 — load .env before other imports
+
 from aiohttp import web
 import numpy as np
-from dotenv import load_dotenv
 
 import discord
 from discord.ext import commands
@@ -380,12 +381,10 @@ class DiscordVoiceBot(commands.Bot):
 def main():
     config_dir = Path(__file__).parent
 
-    env_path = config_dir / ".env"
-    if env_path.exists():
-        load_dotenv(env_path, override=True)
-        log.info("✅ Loaded .env")
+    if load_env.ENV_LOADED_FROM and load_env.ENV_LOADED_FROM.is_file():
+        log.info("✅ Loaded .env from %s", load_env.ENV_LOADED_FROM)
     else:
-        log.warning("⚠️  .env file not found at %s", env_path)
+        log.warning("⚠️  .env file not found at %s", config_dir / ".env")
 
     config_path = config_dir / "config.json"
     if config_path.exists():

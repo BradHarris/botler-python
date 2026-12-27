@@ -53,3 +53,8 @@ depends = ["setup-stt"]
 description = "Run Discord bot"
 run = "python chatbot_discord.py"
 depends = ["setup-discord"]
+
+[tasks.export]
+description = "Export text to WAV (paragraph split on blank lines)"
+run = "python tts_export.py"
+depends = ["setup-tts"]
